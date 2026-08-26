@@ -1,0 +1,222 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions for secure authorization
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // CRITICAL: Firebase Auth's request.auth.uid (e.g. a 28-char Google-derived
+    // string) is NEVER equal to this app's human-readable Zyne User ID
+    // (e.g. "ZY000001"), which is what's actually used as the /users/{userId}
+    // document ID and as the userId field on withdrawals/transactions/
+    // notifications/referrals. Comparing request.auth.uid directly to those
+    // Zyne IDs (as this file previously did everywhere) means the condition is
+    // NEVER true for a real user, so every "owner" rule always evaluated to
+    // false for non-admins.
+    //
+    // Fix: a uid_map/{authUid} document (created once at login, doc ID == the
+    // caller's own auth.uid so it's trivially self-ownable) bridges auth.uid ->
+    // Zyne userId. ownerZyneId() resolves the caller's own Zyne userId through
+    // that bridge so ownership checks actually work.
+    function ownerZyneId() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/uid_map/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/uid_map/$(request.auth.uid)).data.userId
+        : null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && ownerZyneId() == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.admin == true ||
+        (request.auth.token.email != null && request.auth.token.email.lower() == 'buddepubasu123@gmail.com')
+      );
+    }
+
+    // uid_map: one-time, self-claimed bridge from Firebase Auth uid -> Zyne
+    // userId. Document ID MUST equal the caller's own auth.uid, so this is safe
+    // to self-create. It cannot be re-claimed/overwritten by anyone once set
+    // (except admin, for support/recovery), so a user cannot later reassign
+    // their auth.uid to someone else's Zyne userId to hijack that account.
+    match /uid_map/{authUid} {
+      allow read: if isAuthenticated() && (request.auth.uid == authUid || isAdmin());
+      allow create: if isAuthenticated() &&
+        request.auth.uid == authUid &&
+        request.resource.data.userId is string &&
+        request.resource.data.userId.size() > 0;
+      allow update, delete: if isAdmin();
+    }
+
+    // Users collection:
+    // - Non-admin users can ONLY read their own profile document.
+    // - Non-admin users CANNOT modify isAdmin, isBanned, availableBalance, or lifetimeEarnings.
+    // - Only authorized administrator can read all users or modify administrative fields.
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      allow create: if isAuthenticated() && isOwner(userId) && (
+        !('isAdmin' in request.resource.data) ||
+        request.resource.data.isAdmin == false ||
+        isAdmin()
+      );
+      allow update: if isAuthenticated() && (
+        isAdmin() || (
+          isOwner(userId) &&
+          (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false) &&
+          (!('isBanned' in request.resource.data) || request.resource.data.isBanned == resource.data.isBanned) &&
+          (!('lifetimeEarnings' in request.resource.data) || request.resource.data.lifetimeEarnings == resource.data.lifetimeEarnings) &&
+          (
+            // Case A: ordinary profile update — balance & pending-withdrawal
+            // lock must be left untouched.
+            (
+              (!('availableBalance' in request.resource.data) || request.resource.data.availableBalance == resource.data.availableBalance) &&
+              (!('hasPendingWithdrawal' in request.resource.data) || request.resource.data.hasPendingWithdrawal == resource.data.hasPendingWithdrawal)
+            )
+            ||
+            // Case B: the ONE money-moving write a non-admin may ever make —
+            // reserving funds for their OWN withdrawal request, atomically
+            // alongside creating the matching withdrawals/{id} document (see
+            // ZyneRepository.requestWithdrawal / FirebaseManager's
+            // requestWithdrawalAtomic). Strictly one-directional: balance can
+            // only go DOWN, never below zero, and only when flipping from "no
+            // pending withdrawal" to "has one pending" — a user can never use
+            // this path to top themselves up or clear their own lock.
+            // Firestore rules can't cross-validate this write against the
+            // sibling withdrawal document's exact amount within the same
+            // transaction, so this is a scoped trust boundary, not an
+            // absolute guarantee — the manual, human-reviewed UPI payout step
+            // remains the final backstop before real money ever moves.
+            (
+              resource.data.hasPendingWithdrawal != true &&
+              request.resource.data.hasPendingWithdrawal == true &&
+              request.resource.data.availableBalance < resource.data.availableBalance &&
+              request.resource.data.availableBalance >= 0
+            )
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Offers collection (Brand tasks): Publicly readable, writeable ONLY by administrator
+    match /offers/{offerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Withdrawals collection: Users can view their own, create Pending requests; ONLY admin can approve/reject/payout
+    match /withdrawals/{withdrawalId} {
+      allow read: if isAuthenticated() && (resource.data.userId == ownerZyneId() || isAdmin());
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == ownerZyneId() && 
+        request.resource.data.status == 'Pending' &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0;
+      allow update, delete: if isAdmin();
+    }
+
+    // Transactions collection: User reads own; the ONLY transaction type a user
+    // may write for themselves is "Withdrawal Requested" (created alongside their
+    // own withdrawal request). Every money-crediting transaction type (Reward
+    // Credited, Referral Bonus, Withdrawal Approved/Paid, manual adjustments)
+    // is admin-only, so a user cannot fabricate reward/referral history.
+    match /transactions/{transactionId} {
+      allow read: if isAuthenticated() && (resource.data.userId == ownerZyneId() || isAdmin());
+      allow create: if isAuthenticated() && (
+        isAdmin() || (
+          request.resource.data.userId == ownerZyneId() &&
+          request.resource.data.type == 'Withdrawal Requested'
+        )
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Notifications collection: User reads own, updates isRead status
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && (resource.data.userId == ownerZyneId() || isAdmin());
+      allow create: if isAuthenticated() && (request.resource.data.userId == ownerZyneId() || isAdmin());
+      allow update: if isAuthenticated() && (resource.data.userId == ownerZyneId() || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Banners collection: Publicly readable, writeable ONLY by administrator
+    match /banners/{bannerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Announcements collection: Publicly readable, writeable ONLY by administrator
+    match /announcements/{announcementId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Global Settings collection: Publicly readable, writeable ONLY by administrator
+    match /settings/{settingId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Referrals collection: Read by referrer/friend/admin.
+    // Document ID is deterministic: "REF_" + the referred friend's Firebase Auth
+    // UID (a permanent identifier for that real person) — NOT their Zyne userId.
+    // This is what makes referral creation idempotent at the DATABASE level:
+    // create only succeeds if no document already exists for that friendAuthUid,
+    // so no code path — repeated sign-in, app restart, reinstall, a duplicate-
+    // listener bug, or a retried registration that mints a second Zyne userId —
+    // can ever produce a second referral relationship for the same real person.
+    // Create is allowed ONLY by the referred friend themselves, for their own
+    // brand-new, unqualified referral record — a user cannot claim to be
+    // someone else's referral, cannot self-refer, and cannot create a
+    // pre-qualified/pre-rewarded record.
+    // Update (qualifying a referral and unlocking the ₹10 bonus) is ADMIN ONLY —
+    // this matches the app's real flow, since qualification is always triggered
+    // from the admin-credited-reward transaction, never from the user's own session.
+    match /referrals/{referralId} {
+      allow read: if isAuthenticated() && (
+        resource.data.referrerUserId == ownerZyneId() || 
+        resource.data.friendUserId == ownerZyneId() || 
+        isAdmin()
+      );
+      allow create: if isAuthenticated() && (
+        isAdmin() || (
+          referralId == ('REF_' + request.auth.uid) &&
+          request.resource.data.friendUserId == ownerZyneId() &&
+          request.resource.data.friendAuthUid == request.auth.uid &&
+          request.resource.data.referrerUserId != ownerZyneId() &&
+          request.resource.data.isQualified == false &&
+          request.resource.data.status == 'JOINED_PENDING' &&
+          !exists(/databases/$(database)/documents/referrals/$(referralId))
+        )
+      );
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Device bindings: server-verifiable "one Zyne account per device" enforcement.
+    // Document ID is the device's ANDROID_ID. A binding can only be CREATED if no
+    // document already exists for that device — so a second Google account cannot
+    // register on an already-bound device, and this cannot be bypassed by clearing
+    // local app data or reinstalling (the binding lives in Firestore, not on-device).
+    // Only the bound owner may refresh it; only admin may reset/reassign it.
+    match /device_bindings/{deviceId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        request.resource.data.userId == ownerZyneId() &&
+        !exists(/databases/$(database)/documents/device_bindings/$(deviceId));
+      allow update: if isAuthenticated() && (
+        resource.data.userId == ownerZyneId() || isAdmin()
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Audit logs: Strictly administrator ONLY (Both Read and Write)
+    match /audit_logs/{logId} {
+      allow read, write: if isAdmin();
+    }
+  }
+}
